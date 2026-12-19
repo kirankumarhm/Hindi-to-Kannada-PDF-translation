@@ -1,0 +1,49 @@
+# Rust / Cargo build artifacts
+# (Keep Cargo.lock committed since this is a binary application.)
+/target/
+
+# Packaging output
+/dist/
+
+# CMake / native C++ build artifacts
+native/build/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+*.o
+*.a
+*.so
+*.dylib
+
+# Temporary, checkpoint, and local runtime files
+*.tmp
+*.kn.tmp
+*.json.tmp
+*.partial.pdf
+.job-*.partial.pdf
+ocr-*.png
+/work/
+/output/
+settings.json
+
+# Logs
+*.log
+
+# Local environment files
+.env
+.env.*
+
+# macOS / OS metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+
+# Editors & IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

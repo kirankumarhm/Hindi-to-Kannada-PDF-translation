@@ -9,6 +9,7 @@
 #include <ctranslate2/translator.h>
 #include <sentencepiece_processor.h>
 #include <unicode/translit.h>
+#include <unicode/uchar.h>
 #include <unicode/unistr.h>
 #include <unicode/utypes.h>
 
@@ -76,6 +77,97 @@ static bool begins_word(const std::string& piece) {
     return piece.compare(0, 3, "\xE2\x96\x81") == 0;
 }
 
+static bool has_letter(const std::string& text) {
+    const icu::UnicodeString unicode = icu::UnicodeString::fromUTF8(text);
+    for (int32_t i = 0; i < unicode.length();) {
+        const UChar32 ch = unicode.char32At(i);
+        if (u_isalpha(ch)) return true;
+        i += U16_LENGTH(ch);
+    }
+    return false;
+}
+
+static std::string trim_copy(const std::string& text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+static std::vector<std::string> split_paragraphs(const std::string& text) {
+    std::vector<std::string> paragraphs;
+    std::string current;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        const auto end = text.find('\n', start);
+        const auto line = trim_copy(
+            end == std::string::npos ? text.substr(start) : text.substr(start, end - start));
+        if (line.empty()) {
+            if (!current.empty()) {
+                paragraphs.push_back(std::move(current));
+                current.clear();
+            }
+        } else {
+            if (!current.empty()) current.push_back(' ');
+            current += line;
+        }
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    if (!current.empty()) paragraphs.push_back(std::move(current));
+    return paragraphs;
+}
+
+static std::string join_with_space(const std::string& left, const std::string& right) {
+    if (left.empty()) return right;
+    if (right.empty()) return left;
+    return left + " " + right;
+}
+
+static std::string translate_pieces(
+    ctranslate2::Translator& model,
+    const std::vector<std::string>& pieces,
+    std::size_t begin,
+    std::size_t end,
+    const std::string& source_language,
+    const std::string& target_language
+) {
+    constexpr std::size_t max_decoding = 256;
+    constexpr std::size_t min_split_pieces = 16;
+
+    std::vector<std::string> tagged{source_language, target_language};
+    tagged.insert(tagged.end(), pieces.begin() + begin, pieces.begin() + end);
+
+    ctranslate2::TranslationOptions options;
+    options.beam_size = 5;
+    options.max_input_length = 160;
+    options.max_decoding_length = max_decoding;
+    options.repetition_penalty = 1.2f;
+    options.no_repeat_ngram_size = 4;
+
+    auto batch = model.translate_batch({tagged}, options);
+    if (batch.empty()) throw std::runtime_error("Translation model returned no output");
+    const auto& tokens = batch.front().output();
+    if (tokens.empty() || tokens.size() >= max_decoding) {
+        if (end - begin > min_split_pieces) {
+            std::size_t mid = begin + (end - begin) / 2;
+            while (mid > begin + 1 && !begins_word(pieces[mid])) --mid;
+            if (mid <= begin + 1 || mid >= end) {
+                mid = begin + (end - begin) / 2;
+            }
+            const auto left = translate_pieces(
+                model, pieces, begin, mid, source_language, target_language);
+            const auto right = translate_pieces(
+                model, pieces, mid, end, source_language, target_language);
+            return join_with_space(left, right);
+        }
+        if (tokens.empty()) return {};
+        // Avoid propagating a runaway repetition loop on tiny OCR-noise fragments.
+        return reconstruct(std::vector<std::string>(pieces.begin() + begin, pieces.begin() + end));
+    }
+    return reconstruct(tokens);
+}
+
 static std::string translate_stage(
     ctranslate2::Translator& model,
     sentencepiece::SentencePieceProcessor& tokenizer,
@@ -88,8 +180,7 @@ static std::string translate_stage(
     if (!status.ok()) throw std::runtime_error("SentencePiece encoding failed: " + std::string(status.message()));
     if (pieces.empty()) return {};
 
-    constexpr std::size_t max_pieces = 145;
-    constexpr std::size_t max_decoding = 256;
+    constexpr std::size_t max_pieces = 110;
     std::string result;
 
     for (std::size_t begin = 0; begin < pieces.size();) {
@@ -98,20 +189,9 @@ static std::string translate_stage(
             while (end > begin + 1 && !begins_word(pieces[end])) --end;
         }
 
-        std::vector<std::string> tagged{source_language, target_language};
-        tagged.insert(tagged.end(), pieces.begin() + begin, pieces.begin() + end);
-        ctranslate2::TranslationOptions options;
-        options.beam_size = 5;
-        options.max_input_length = 160;
-        options.max_decoding_length = max_decoding;
-        auto batch = model.translate_batch({tagged}, options);
-        if (batch.empty()) throw std::runtime_error("Translation model returned no output");
-        const auto& tokens = batch.front().output();
-        if (tokens.empty() || tokens.size() >= max_decoding) {
-            throw std::runtime_error("Translation returned empty or possibly truncated output");
-        }
-        if (!result.empty()) result.push_back(' ');
-        result += reconstruct(tokens);
+        const auto chunk = translate_pieces(
+            model, pieces, begin, end, source_language, target_language);
+        result = join_with_space(result, chunk);
         begin = end;
     }
     return result;
@@ -125,18 +205,32 @@ static std::string translate_text(
     const std::string source(input ? input : "");
     const std::string language(source_language ? source_language : "");
     if (source.empty()) return {};
-
-    std::string indic;
-    if (language == "eng_Latn") {
-        indic = translate_stage(*engine.english_to_indic, engine.english_tokenizer,
-                                source, "eng_Latn", "kan_Knda");
-    } else if (language == "hin_Deva" || language == "san_Deva") {
-        const auto english_text = translate_stage(*engine.indic_to_english, engine.hindi_tokenizer,
-                                                  source, language, "eng_Latn");
-        indic = translate_stage(*engine.english_to_indic, engine.english_tokenizer,
-                                english_text, "eng_Latn", "kan_Knda");
-    } else {
+    if (language != "eng_Latn" && language != "hin_Deva" && language != "san_Deva") {
         throw std::runtime_error("Unsupported source language tag: " + language);
+    }
+
+    const auto paragraphs = split_paragraphs(source);
+    std::string indic;
+    for (const auto& paragraph : paragraphs) {
+        std::string translated;
+        if (!has_letter(paragraph)) {
+            translated = paragraph;
+        } else if (language == "eng_Latn") {
+            translated = translate_stage(*engine.english_to_indic, engine.english_tokenizer,
+                                         paragraph, "eng_Latn", "kan_Knda");
+        } else {
+            const auto english_text = translate_stage(*engine.indic_to_english, engine.hindi_tokenizer,
+                                                      paragraph, language, "eng_Latn");
+            if (!english_text.empty()) {
+                translated = translate_stage(*engine.english_to_indic, engine.english_tokenizer,
+                                             english_text, "eng_Latn", "kan_Knda");
+            } else {
+                translated = paragraph;
+            }
+        }
+        if (translated.empty()) continue;
+        if (!indic.empty()) indic += "\n\n";
+        indic += translated;
     }
 
     icu::UnicodeString output = icu::UnicodeString::fromUTF8(indic);
