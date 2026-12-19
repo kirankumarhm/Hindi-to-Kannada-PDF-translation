@@ -14,6 +14,10 @@ FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 echo "==> Building release binary..."
+if [[ -z "${CT2_INSTALL:-}" && -d "$APP_ROOT/../ctranslate2/install/lib/cmake/ctranslate2" ]]; then
+    export CT2_INSTALL="$APP_ROOT/../ctranslate2/install"
+    echo "    Auto-detected CT2_INSTALL=$CT2_INSTALL"
+fi
 cargo build --release --manifest-path "$APP_ROOT/Cargo.toml"
 
 NATIVE_LIB="$(find "$TARGET_DIR/build" -type f -name 'libindic_standalone_native.dylib' -print -quit)"

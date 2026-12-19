@@ -1,4 +1,5 @@
 use crate::settings::AppSettings;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::{self, OpenOptions};
@@ -6,6 +7,17 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[repr(C)]
+struct StandaloneOverlayBox {
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+    is_ellipse: c_int,
+    erase_only_ink: c_int,
+    text: *const c_char,
+}
 
 unsafe extern "C" {
     fn standalone_engine_create(model_root: *const c_char, error: *mut *mut c_char) -> *mut c_void;
@@ -37,6 +49,13 @@ unsafe extern "C" {
         text: *const c_char,
         image_paths: *const *const c_char,
         image_count: c_int,
+        error: *mut *mut c_char,
+    ) -> c_int;
+    fn standalone_pdf_add_comic_page(
+        handle: *mut c_void,
+        png_path: *const c_char,
+        boxes: *const StandaloneOverlayBox,
+        box_count: c_int,
         error: *mut *mut c_char,
     ) -> c_int;
     fn standalone_pdf_finish(handle: *mut c_void, error: *mut *mut c_char) -> c_int;
@@ -95,6 +114,7 @@ pub enum PictureMode {
     TextOnly,
     PreserveOriginals,
     EnhanceOriginals,
+    ComicOverlay,
 }
 
 impl PictureMode {
@@ -102,6 +122,7 @@ impl PictureMode {
         match value {
             "text_only" => Self::TextOnly,
             "enhance_originals" => Self::EnhanceOriginals,
+            "comic_overlay" => Self::ComicOverlay,
             _ => Self::PreserveOriginals,
         }
     }
@@ -111,8 +132,22 @@ impl PictureMode {
             Self::TextOnly => "text_only",
             Self::PreserveOriginals => "preserve_originals",
             Self::EnhanceOriginals => "enhance_originals",
+            Self::ComicOverlay => "comic_overlay",
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComicBox {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    #[serde(default)]
+    pub is_ellipse: bool,
+    #[serde(default)]
+    pub erase_only_ink: bool,
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -254,6 +289,38 @@ pub fn check_setup(settings: &AppSettings) -> SetupReport {
         report.warnings.push(
             "No image enhancer command is configured; extracted pictures will be kept as originals.".into(),
         );
+    }
+
+    if PictureMode::from_setting(&settings.picture_mode) == PictureMode::ComicOverlay {
+        let has_custom_url = !settings.vision_api_url.trim().is_empty();
+        let key_env = settings.vision_api_key_env.trim();
+        let has_key = !key_env.is_empty()
+            && std::env::var(key_env).is_ok_and(|value| !value.trim().is_empty());
+        if has_custom_url || has_key {
+            if let Err(error) = check_program("curl", "--version") {
+                report
+                    .errors
+                    .push(format!("Comic Vision LLM requires curl: {error}"));
+            } else {
+                let model = if settings.vision_model.trim().is_empty() {
+                    "gemini-2.5-flash"
+                } else {
+                    settings.vision_model.trim()
+                };
+                report
+                    .checks
+                    .push(format!("Comic Vision LLM configured ({model})"));
+            }
+        } else {
+            let env_label = if key_env.is_empty() {
+                "GEMINI_API_KEY"
+            } else {
+                key_env
+            };
+            report.warnings.push(format!(
+                "No Vision LLM configured ({env_label} unset and Vision API URL empty); comic mode will fall back to local Tesseract TSV + IndicTrans2."
+            ));
+        }
     }
 
     report
@@ -426,6 +493,54 @@ impl PdfWriter {
         Ok(())
     }
 
+    fn add_comic_page(&mut self, png_path: &Path, boxes: &[ComicBox]) -> Result<(), String> {
+        let path = CString::new(
+            png_path
+                .to_str()
+                .ok_or("Comic page image path is not valid UTF-8")?,
+        )
+        .map_err(|_| "Comic page image path contains a NUL byte")?;
+        let c_texts: Vec<CString> = boxes
+            .iter()
+            .map(|b| {
+                CString::new(b.text.replace('\0', " "))
+                    .map_err(|_| "Comic overlay text contains an invalid NUL byte".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let ffi_boxes: Vec<StandaloneOverlayBox> = boxes
+            .iter()
+            .zip(c_texts.iter())
+            .map(|(b, t)| StandaloneOverlayBox {
+                x: b.x as c_int,
+                y: b.y as c_int,
+                w: b.w as c_int,
+                h: b.h as c_int,
+                is_ellipse: c_int::from(b.is_ellipse),
+                erase_only_ink: c_int::from(b.erase_only_ink),
+                text: t.as_ptr(),
+            })
+            .collect();
+        let ptr = if ffi_boxes.is_empty() {
+            std::ptr::null()
+        } else {
+            ffi_boxes.as_ptr()
+        };
+        let mut error = std::ptr::null_mut();
+        let status = unsafe {
+            standalone_pdf_add_comic_page(
+                self.handle,
+                path.as_ptr(),
+                ptr,
+                ffi_boxes.len() as c_int,
+                &mut error,
+            )
+        };
+        if status != 0 {
+            return Err(unsafe { take_native_error(error) });
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), String> {
         if self.finished {
             return Ok(());
@@ -558,15 +673,33 @@ where
     let image_meta = pdf_image_list(&input, page_count, &config.settings.tools.pdfimages)?;
     let image_counts = count_images_per_page(&image_meta, page_count);
     let repeated_objects = find_repeated_small_objects(&image_meta, page_size);
+    let output_temp = output_parent.join(format!(".{job_id}.partial.pdf"));
+    let _ = fs::remove_file(&output_temp);
+
+    if config.picture_mode == PictureMode::ComicOverlay {
+        let result = run_comic_overlay_job(
+            &input,
+            &output,
+            &output_temp,
+            &job_dir,
+            page_count,
+            &image_meta,
+            &config,
+            cancel,
+            &mut report,
+        );
+        if !matches!(result, Ok(JobOutcome::Completed)) {
+            let _ = fs::remove_file(&output_temp);
+        }
+        return result;
+    }
+
     report(Progress {
         page: 0,
         total: page_count,
         detail: "Loading local translation models".into(),
     });
     let engine = TranslationEngine::new(Path::new(&config.settings.model_root))?;
-
-    let output_temp = output_parent.join(format!(".{job_id}.partial.pdf"));
-    let _ = fs::remove_file(&output_temp);
 
     let result = (|| -> Result<JobOutcome, String> {
         let mut writer = PdfWriter::create(&output_temp, config.font_size)?;
@@ -1287,6 +1420,603 @@ fn detect_source_language(text: &str, fallback: SourceLanguage) -> SourceLanguag
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_comic_overlay_job<F>(
+    input: &Path,
+    output: &Path,
+    output_temp: &Path,
+    job_dir: &Path,
+    page_count: u32,
+    image_meta: &[PdfImageMeta],
+    config: &JobConfig,
+    cancel: &AtomicBool,
+    report: &mut F,
+) -> Result<JobOutcome, String>
+where
+    F: FnMut(Progress),
+{
+    let comic_dir = job_dir.join("comic");
+    fs::create_dir_all(&comic_dir)
+        .map_err(|error| format!("Cannot create comic checkpoint directory: {error}"))?;
+
+    let mut local_engine: Option<TranslationEngine> = None;
+    let use_vision = vision_is_configured(&config.settings);
+
+    let mut writer = PdfWriter::create(output_temp, config.font_size)?;
+    for page in 1..=page_count {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(JobOutcome::Cancelled);
+        }
+        report(Progress {
+            page: page - 1,
+            total: page_count,
+            detail: format!("Processing comic page {page} of {page_count}"),
+        });
+
+        let page_png = comic_dir.join(format!("page-{page:08}.png"));
+        if !page_png.is_file() {
+            extract_comic_page_png(
+                input,
+                page,
+                image_meta,
+                config.dpi,
+                &config.settings.tools.pdfimages,
+                &config.settings.tools.pdftoppm,
+                &page_png,
+            )?;
+        }
+        let (img_w, img_h) = read_png_dimensions(&page_png)?;
+
+        let boxes_cache = comic_dir.join(format!("page-{page:08}.boxes.json"));
+        let boxes: Vec<ComicBox> = if boxes_cache.is_file() {
+            let data = fs::read_to_string(&boxes_cache)
+                .map_err(|error| format!("Cannot read comic checkpoint for page {page}: {error}"))?;
+            serde_json::from_str(&data).unwrap_or_default()
+        } else {
+            let detected = if use_vision {
+                match detect_comic_boxes_vision(
+                    &page_png,
+                    img_w,
+                    img_h,
+                    &config.settings,
+                ) {
+                    Ok(boxes) => Ok(boxes),
+                    Err(error) => {
+                        report(Progress {
+                            page: page - 1,
+                            total: page_count,
+                            detail: format!(
+                                "Page {page}: Vision LLM failed ({error}); falling back to local OCR"
+                            ),
+                        });
+                        detect_comic_boxes_local_ocr(
+                            &page_png,
+                            img_w,
+                            img_h,
+                            config,
+                            &mut local_engine,
+                            report,
+                            page,
+                            page_count,
+                        )
+                    }
+                }
+            } else {
+                detect_comic_boxes_local_ocr(
+                    &page_png,
+                    img_w,
+                    img_h,
+                    config,
+                    &mut local_engine,
+                    report,
+                    page,
+                    page_count,
+                )
+            }?;
+            let json = serde_json::to_vec_pretty(&detected)
+                .map_err(|error| format!("Cannot serialize comic checkpoint: {error}"))?;
+            let tmp = boxes_cache.with_extension("json.tmp");
+            fs::write(&tmp, json)
+                .map_err(|error| format!("Cannot write comic checkpoint: {error}"))?;
+            fs::rename(&tmp, &boxes_cache)
+                .map_err(|error| format!("Cannot finalize comic checkpoint: {error}"))?;
+            detected
+        };
+
+        writer
+            .add_comic_page(&page_png, &boxes)
+            .map_err(|error| format!("Could not render comic page {page}: {error}"))?;
+
+        report(Progress {
+            page,
+            total: page_count,
+            detail: format!(
+                "Completed comic page {page} of {page_count} ({} bubble(s))",
+                boxes.len()
+            ),
+        });
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(JobOutcome::Cancelled);
+    }
+    writer.finish()?;
+    drop(writer);
+    validate_output_pdf(output_temp, &config.settings.tools.pdfinfo)?;
+    if output.exists() && !config.overwrite_output {
+        return Err("Output file appeared during translation; refusing to overwrite it".into());
+    }
+    fs::rename(output_temp, output)
+        .map_err(|error| format!("Cannot finalize output PDF: {error}"))?;
+    Ok(JobOutcome::Completed)
+}
+
+fn vision_is_configured(settings: &AppSettings) -> bool {
+    if !settings.vision_api_url.trim().is_empty() {
+        return true;
+    }
+    let key_env = settings.vision_api_key_env.trim();
+    !key_env.is_empty() && std::env::var(key_env).is_ok_and(|value| !value.trim().is_empty())
+}
+
+fn extract_comic_page_png(
+    pdf: &Path,
+    page: u32,
+    image_meta: &[PdfImageMeta],
+    dpi: u32,
+    pdfimages: &str,
+    pdftoppm: &str,
+    target_png: &Path,
+) -> Result<(), String> {
+    let page_images: Vec<&PdfImageMeta> = image_meta
+        .iter()
+        .filter(|m| m.page == page && !m.is_mask)
+        .collect();
+    let parent = target_png
+        .parent()
+        .ok_or("Comic page target path has no parent")?;
+
+    // Extract native full-page scan directly when a page is a single raster image.
+    if page_images.len() == 1 {
+        let prefix = parent.join(format!("native-{page:08}"));
+        let page_text = page.to_string();
+        let status = Command::new(pdfimages)
+            .args(["-png", "-f", &page_text, "-l", &page_text])
+            .arg(pdf)
+            .arg(&prefix)
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            let mut extracted: Vec<PathBuf> = fs::read_dir(parent)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| {
+                            n.starts_with(&format!("native-{page:08}-")) && n.ends_with(".png")
+                        })
+                })
+                .collect();
+            extracted.sort();
+            if extracted.len() == 1 {
+                fs::rename(&extracted[0], target_png)
+                    .map_err(|error| format!("Cannot store extracted comic page: {error}"))?;
+                return Ok(());
+            }
+            for leftover in extracted {
+                let _ = fs::remove_file(leftover);
+            }
+        }
+    }
+
+    // Fallback: render the page cleanly with pdftoppm (handles multi-layer comics).
+    let prefix = parent.join(format!("render-{page:08}"));
+    let rendered = prefix.with_extension("png");
+    let page_text = page.to_string();
+    let render = Command::new(pdftoppm)
+        .args(["-f", &page_text, "-l", &page_text, "-png", "-singlefile"])
+        .arg("-r")
+        .arg(dpi.min(220).to_string())
+        .arg(pdf)
+        .arg(&prefix)
+        .output()
+        .map_err(|error| format!("Cannot render comic page {page}: {error}"))?;
+    if !render.status.success() || !rendered.is_file() {
+        return Err(format!("Could not render comic page {page}"));
+    }
+    fs::rename(&rendered, target_png)
+        .map_err(|error| format!("Cannot store rendered comic page: {error}"))
+}
+
+fn read_png_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    let mut file = fs::File::open(path)
+        .map_err(|error| format!("Cannot open comic PNG {}: {error}", path.display()))?;
+    let mut header = [0u8; 24];
+    file.read_exact(&mut header)
+        .map_err(|error| format!("Cannot read PNG header {}: {error}", path.display()))?;
+    if &header[0..8] != b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
+        return Err(format!("File {} is not a valid PNG", path.display()));
+    }
+    let width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+    let height = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
+    if width == 0 || height == 0 {
+        return Err("PNG has zero dimensions".into());
+    }
+    Ok((width, height))
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn detect_comic_boxes_vision(
+    png_path: &Path,
+    img_w: u32,
+    img_h: u32,
+    settings: &AppSettings,
+) -> Result<Vec<ComicBox>, String> {
+    let image_bytes =
+        fs::read(png_path).map_err(|error| format!("Cannot read comic PNG: {error}"))?;
+    let image_b64 = base64_encode(&image_bytes);
+    let model = if settings.vision_model.trim().is_empty() {
+        "gemini-2.5-flash"
+    } else {
+        settings.vision_model.trim()
+    };
+    let custom_url = settings.vision_api_url.trim();
+    let is_gemini = custom_url.is_empty() || custom_url.contains("generativelanguage.googleapis.com");
+    let url = if custom_url.is_empty() {
+        format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")
+    } else {
+        custom_url.to_string()
+    };
+    let key_env = settings.vision_api_key_env.trim();
+    let api_key = if key_env.is_empty() {
+        None
+    } else {
+        std::env::var(key_env).ok().filter(|v| !v.trim().is_empty())
+    };
+
+    let prompt = format!(
+        "This is a comic book page image of exact size {img_w}x{img_h} pixels. \
+Find every speech bubble, thought bubble, and narration caption box containing dialogue or story text \
+(skip page covers with only decorative logos if unclear, or include title text only if inside a clear box). \
+For each text region in comic reading order: \
+1. Give its tight pixel bounding box inside the bubble/box outline: x, y, w, h (integers within 0..{img_w} and 0..{img_h}). \
+2. Set \"shape\" to \"ellipse\" for rounded speech/thought bubbles, or \"rect\" for rectangular caption boxes. \
+3. Translate the text into natural, idiomatic Kannada (keeping proper names like Rama, Laxmana, Bharata, Vishwamitra accurate). \
+Return ONLY JSON matching: {{\"boxes\":[{{\"x\":0,\"y\":0,\"w\":100,\"h\":50,\"shape\":\"ellipse\",\"erase_only_ink\":true,\"text\":\"...\"}}]}}. \
+If the page has no dialogue or caption text, return {{\"boxes\":[]}}."
+    );
+
+    let payload = if is_gemini {
+        serde_json::json!({
+            "contents": [{
+                "parts": [
+                    { "text": prompt },
+                    { "inline_data": { "mime_type": "image/png", "data": image_b64 } }
+                ]
+            }],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json"
+            }
+        })
+    } else {
+        let data_uri = format!("data:image/png;base64,{image_b64}");
+        serde_json::json!({
+            "model": model,
+            "temperature": 0.1,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": prompt },
+                    { "type": "image_url", "image_url": { "url": data_uri } }
+                ]
+            }]
+        })
+    };
+
+    let payload_path = png_path.with_extension("req.json");
+    let body = serde_json::to_vec(&payload)
+        .map_err(|error| format!("Cannot serialize Vision LLM request: {error}"))?;
+    fs::write(&payload_path, body)
+        .map_err(|error| format!("Cannot write temporary Vision request: {error}"))?;
+
+    // Pass API key header via curl --config stdin so secrets do not appear in process arguments.
+    let mut curl_cfg = String::new();
+    curl_cfg.push_str("header = \"Content-Type: application/json\"\n");
+    if let Some(key) = &api_key {
+        let sanitized = key.trim().replace('"', "\\\"");
+        if is_gemini {
+            curl_cfg.push_str(&format!("header = \"x-goog-api-key: {sanitized}\"\n"));
+        } else {
+            curl_cfg.push_str(&format!("header = \"Authorization: Bearer {sanitized}\"\n"));
+        }
+    }
+
+    let mut child = Command::new("curl")
+        .args(["-sS", "--max-time", "120", "--fail-with-body", "--config", "-"])
+        .arg("-X")
+        .arg("POST")
+        .arg(&url)
+        .arg("--data-binary")
+        .arg(format!("@{}", payload_path.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            let _ = fs::remove_file(&payload_path);
+            format!("Cannot run curl: {error}")
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(curl_cfg.as_bytes());
+    }
+    let output = child.wait_with_output().map_err(|error| {
+        let _ = fs::remove_file(&payload_path);
+        format!("curl wait failed: {error}")
+    })?;
+    let _ = fs::remove_file(&payload_path);
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let snippet: String = format!("{stderr} {stdout}").trim().chars().take(240).collect();
+        return Err(format!("Vision API error: {snippet}"));
+    }
+
+    let response_json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Vision API returned invalid JSON: {error}"))?;
+    let raw_text = if is_gemini {
+        response_json["candidates"][0]["content"]["parts"][0]["text"]
+            .as_str()
+            .ok_or("Gemini response missing text part")?
+    } else {
+        response_json["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or("Vision API response missing message content")?
+    };
+
+    parse_vision_boxes_json(raw_text, img_w, img_h)
+}
+
+fn parse_vision_boxes_json(raw: &str, img_w: u32, img_h: u32) -> Result<Vec<ComicBox>, String> {
+    let mut trimmed = raw.trim();
+    if let Some(stripped) = trimmed.strip_prefix("```json") {
+        trimmed = stripped.trim();
+    } else if let Some(stripped) = trimmed.strip_prefix("```") {
+        trimmed = stripped.trim();
+    }
+    if let Some(stripped) = trimmed.strip_suffix("```") {
+        trimmed = stripped.trim();
+    }
+    // Extract outer JSON object if extra prose surrounds it.
+    let json_slice = match (trimmed.find('{'), trimmed.rfind('}')) {
+        (Some(start), Some(end)) if end >= start => &trimmed[start..=end],
+        _ => trimmed,
+    };
+
+    let parsed: serde_json::Value = serde_json::from_str(json_slice)
+        .map_err(|error| format!("Could not parse Vision JSON boxes: {error}"))?;
+    let Some(items) = parsed.get("boxes").and_then(|v| v.as_array()) else {
+        return Err("Vision JSON response is missing 'boxes' array".into());
+    };
+
+    let iw = img_w as i32;
+    let ih = img_h as i32;
+    let mut result = Vec::new();
+    for item in items {
+        let x = item["x"].as_f64().unwrap_or(0.0).round() as i32;
+        let y = item["y"].as_f64().unwrap_or(0.0).round() as i32;
+        let w = item["w"].as_f64().unwrap_or(0.0).round() as i32;
+        let h = item["h"].as_f64().unwrap_or(0.0).round() as i32;
+        let text = item["text"].as_str().unwrap_or("").trim().to_string();
+        if text.is_empty() || w < 20 || h < 14 {
+            continue;
+        }
+        let cx = x.clamp(0, iw.saturating_sub(1));
+        let cy = y.clamp(0, ih.saturating_sub(1));
+        let cw = w.min(iw - cx);
+        let ch = h.min(ih - cy);
+        if cw < 20 || ch < 14 {
+            continue;
+        }
+        let shape = item["shape"].as_str().unwrap_or("rect");
+        let is_ellipse = shape.eq_ignore_ascii_case("ellipse")
+            || shape.eq_ignore_ascii_case("oval")
+            || shape.eq_ignore_ascii_case("bubble");
+        let erase_only_ink = item["erase_only_ink"].as_bool().unwrap_or(is_ellipse);
+        result.push(ComicBox {
+            x: cx,
+            y: cy,
+            w: cw,
+            h: ch,
+            is_ellipse,
+            erase_only_ink,
+            text,
+        });
+    }
+    Ok(result)
+}
+
+#[derive(Clone, Debug)]
+struct TsvWord {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    block: i32,
+    par: i32,
+    text: String,
+}
+
+fn cluster_tsv_words(tsv: &str, img_w: u32, img_h: u32) -> Vec<(i32, i32, i32, i32, String)> {
+    let mut groups: std::collections::BTreeMap<(i32, i32), Vec<TsvWord>> =
+        std::collections::BTreeMap::new();
+    for line in tsv.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 || cols[0] != "5" {
+            continue;
+        }
+        let conf: f32 = cols[10].parse().unwrap_or(0.0);
+        let text = cols[11].trim();
+        if conf < 50.0 || text.is_empty() {
+            continue;
+        }
+        let block: i32 = cols[2].parse().unwrap_or(0);
+        let par: i32 = cols[3].parse().unwrap_or(0);
+        let x: i32 = cols[6].parse().unwrap_or(0);
+        let y: i32 = cols[7].parse().unwrap_or(0);
+        let w: i32 = cols[8].parse().unwrap_or(0);
+        let h: i32 = cols[9].parse().unwrap_or(0);
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        groups.entry((block, par)).or_default().push(TsvWord {
+            x,
+            y,
+            w,
+            h,
+            block,
+            par,
+            text: text.to_string(),
+        });
+    }
+
+    let iw = img_w as i32;
+    let ih = img_h as i32;
+    let mut boxes = Vec::new();
+    for words in groups.into_values() {
+        let joined = words
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let alpha_count = joined.chars().filter(|c| c.is_alphabetic()).count();
+        if alpha_count < 3 || words.is_empty() {
+            continue;
+        }
+        let mut min_x = iw;
+        let mut min_y = ih;
+        let mut max_x = 0;
+        let mut max_y = 0;
+        for w in &words {
+            min_x = min_x.min(w.x);
+            min_y = min_y.min(w.y);
+            max_x = max_x.max(w.x + w.w);
+            max_y = max_y.max(w.y + w.h);
+        }
+        let pad = 6;
+        let bx = (min_x - pad).max(0);
+        let by = (min_y - pad).max(0);
+        let bw = (max_x + pad).min(iw) - bx;
+        let bh = (max_y + pad).min(ih) - by;
+        if bw >= 30 && bh >= 16 {
+            let _ = (words[0].block, words[0].par);
+            boxes.push((bx, by, bw, bh, joined));
+        }
+    }
+    boxes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_comic_boxes_local_ocr<F>(
+    png_path: &Path,
+    img_w: u32,
+    img_h: u32,
+    config: &JobConfig,
+    local_engine: &mut Option<TranslationEngine>,
+    report: &mut F,
+    page: u32,
+    page_count: u32,
+) -> Result<Vec<ComicBox>, String>
+where
+    F: FnMut(Progress),
+{
+    let ocr = Command::new(&config.settings.tools.tesseract)
+        .arg(png_path)
+        .arg("stdout")
+        .arg("-l")
+        .arg(config.language.tesseract_code())
+        .args(["--oem", "1", "--psm", "11", "tsv"])
+        .output()
+        .map_err(|error| format!("Cannot run Tesseract TSV on comic page {page}: {error}"))?;
+    if !ocr.status.success() {
+        return Err(format!(
+            "Tesseract TSV failed on comic page {page}: {}",
+            String::from_utf8_lossy(&ocr.stderr).trim()
+        ));
+    }
+    let tsv = String::from_utf8_lossy(&ocr.stdout);
+    let clusters = cluster_tsv_words(&tsv, img_w, img_h);
+    if clusters.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if local_engine.is_none() {
+        report(Progress {
+            page: page - 1,
+            total: page_count,
+            detail: "Loading local IndicTrans2 models for offline comic OCR fallback".into(),
+        });
+        *local_engine = Some(TranslationEngine::new(Path::new(&config.settings.model_root))?);
+    }
+    let engine = local_engine.as_ref().expect("engine initialized");
+
+    let mut result = Vec::new();
+    for (x, y, w, h, src_text) in clusters {
+        if !matches_source_language(&src_text, config.language) {
+            continue;
+        }
+        let detected_lang = if config.language == SourceLanguage::Auto {
+            detect_source_language(&src_text, config.fallback_language)
+        } else {
+            config.language
+        };
+        if let Ok(translated) = engine.translate(&src_text, detected_lang) {
+            let cleaned = clean_kannada_spacing(&translated);
+            if !cleaned.is_empty() {
+                result.push(ComicBox {
+                    x,
+                    y,
+                    w,
+                    h,
+                    is_ellipse: false,
+                    erase_only_ink: true,
+                    text: cleaned,
+                });
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn validate_output_pdf(path: &Path, pdfinfo: &str) -> Result<(), String> {
     let metadata =
         fs::metadata(path).map_err(|error| format!("Cannot inspect generated PDF: {error}"))?;
@@ -1486,6 +2216,33 @@ mod tests {
         let input = "ದರ್ಶನ ಯೋಗ ಕಾಲೇಜು , ಆರ್ಯ ವನ ( ಗುಜರಾತ್ ) .\n\nಮತ್ತು   ವಿನಾಶ !";
         let expected = "ದರ್ಶನ ಯೋಗ ಕಾಲೇಜು, ಆರ್ಯ ವನ (ಗುಜರಾತ್).\n\nಮತ್ತು ವಿನಾಶ!";
         assert_eq!(super::clean_kannada_spacing(input), expected);
+    }
+
+    #[test]
+    fn encodes_base64_and_parses_vision_boxes_defensively() {
+        assert_eq!(super::base64_encode(b"Man"), "TWFu");
+        assert_eq!(super::base64_encode(b"Ma"), "TWE=");
+        assert_eq!(super::base64_encode(b"M"), "TQ==");
+
+        let raw = "```json\n{\"boxes\":[{\"x\":-5,\"y\":20,\"w\":250,\"h\":100,\"shape\":\"ellipse\",\"text\":\"ನಮಸ್ಕಾರ\"},{\"x\":10,\"y\":10,\"w\":5,\"h\":5,\"text\":\"tiny\"}]}\n```";
+        let boxes = super::parse_vision_boxes_json(raw, 200, 300).unwrap();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].x, 0);
+        assert_eq!(boxes[0].w, 200);
+        assert!(boxes[0].is_ellipse);
+        assert!(boxes[0].erase_only_ink);
+        assert_eq!(boxes[0].text, "ನಮಸ್ಕಾರ");
+    }
+
+    #[test]
+    fn clusters_tesseract_tsv_words_into_boxes() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t2\t1\t1\t1\t100\t50\t40\t20\t95\tHELLO\n\
+5\t1\t2\t1\t1\t2\t145\t50\t50\t20\t92\tRAMA\n\
+5\t1\t3\t1\t1\t1\t10\t10\t10\t10\t15\tnoise\n";
+        let boxes = super::cluster_tsv_words(tsv, 1000, 1000);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].4, "HELLO RAMA");
     }
 
     #[test]

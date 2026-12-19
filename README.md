@@ -123,8 +123,9 @@ In the **Translate** view, choose how embedded pictures are handled:
 - **Text only:** Emits a clean Kannada text PDF without source pictures.
 - **Keep originals** *(default)*: Extracts page-1 color covers and inline non-mask illustrations (≥ 120×120 px) as PNG, skips tiny icons, masks, repeated headers/logos, and full-page scanned text pages (which are still OCR'd and translated), and embeds kept pictures alongside Kannada text.
 - **Enhance / replace:** Same extraction/filtering rules as **Keep originals**, plus runs your configured **Image enhancer** command on each extracted PNG (cached as `*.enhanced.png`), falling back to the original if unset or failing.
+- **Comic bubbles:** Keeps full comic artwork intact (e.g., *Amar Chitra Katha*), detects speech bubbles and caption boxes, erases the original text using color-matched bubble fill, and overlays auto-fitted Kannada text via Pango/Cairo's Fontconfig/FreeType backend. Uses an optional **Vision LLM** configured in **Setup** (Gemini REST API when `Vision API URL` is empty, or any OpenAI-compatible `/v1/chat/completions` vision endpoint such as Ollama/LM Studio/OpenAI); only the API key's **environment variable name** (default `GEMINI_API_KEY`) is stored in `settings.json`. When no Vision LLM is configured (or if a request fails), it falls back automatically to offline **Tesseract TSV (`--psm 11`) + IndicTrans2**.
 
-Extracted image caches live under `images/page-XXXXXXXX/` inside the job's checkpoint directory so existing `page-*.kn.txt` text checkpoints are reused.
+Extracted image caches live under `images/page-XXXXXXXX/` and comic page caches/boxes live under `comic/page-XXXXXXXX.{png,boxes.json}` inside the job's checkpoint directory so existing checkpoints are reused across reruns.
 
 ## Packaging
 
@@ -167,4 +168,4 @@ The staged folder is `dist/kannada-pdf-studio`. IndicTrans2 weights and system P
 
 PDFs are handled page by page. Image-heavy pages are rendered and OCR'd locally; completed Kannada pages are checkpointed in the configured work directory. Sanskrit digital text is translated using the `san_Deva` model tag. If Tesseract lacks `san` data, scanned Sanskrit uses Hindi Devanagari OCR and Setup displays a warning. Cancelling or interrupting a job retains completed pages for a later resume with the same source and settings.
 
-PDF output uses Pango's Fontconfig/FreeType backend with word wrapping (`PANGO_WRAP_WORD`) and extra vertical line spacing so Kannada conjuncts and word spaces render cleanly. **Keep originals** and **Enhance / replace** preserve book covers and inline illustrations; full-page comic speech-bubble inpainting/overlay (e.g., *Amar Chitra Katha*) and exact original page-layout reconstruction are not yet implemented.
+PDF output uses Pango's Fontconfig/FreeType backend with word wrapping (`PANGO_WRAP_WORD`) and extra vertical line spacing so Kannada conjuncts and word spaces render cleanly. **Keep originals** and **Enhance / replace** preserve book covers and inline illustrations; **Comic bubbles** keeps full-page comic artwork and overlays translated Kannada inside detected speech bubbles and captions (best accuracy requires a configured Vision LLM; offline Tesseract TSV fallback may misread stylized hand-lettered fonts).

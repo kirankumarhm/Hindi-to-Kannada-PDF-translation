@@ -2,6 +2,7 @@
 #include <pango/pangocairo.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -317,6 +318,262 @@ int standalone_pdf_add_page_with_images(
         return -1;
     } catch (...) {
         set_error(error, "Unknown PDF composite page error");
+        return -1;
+    }
+}
+
+struct StandaloneOverlayBox {
+    int x;
+    int y;
+    int w;
+    int h;
+    int is_ellipse;
+    int erase_only_ink;
+    const char* text;
+};
+
+static void sample_bright_bg(
+    cairo_surface_t* surf,
+    int rx, int ry, int rw, int rh,
+    unsigned char* out_r, unsigned char* out_g, unsigned char* out_b
+) {
+    const int w = cairo_image_surface_get_width(surf);
+    const int h = cairo_image_surface_get_height(surf);
+    const int stride = cairo_image_surface_get_stride(surf);
+    unsigned char* data = cairo_image_surface_get_data(surf);
+
+    double sr = 0.0, sg = 0.0, sb = 0.0;
+    int count = 0;
+    const int y_end = std::min(h, ry + rh);
+    const int x_end = std::min(w, rx + rw);
+    for (int y = std::max(0, ry); y < y_end; ++y) {
+        unsigned char* row = data + y * stride;
+        for (int x = std::max(0, rx); x < x_end; ++x) {
+            const unsigned char b = row[x * 4 + 0];
+            const unsigned char g = row[x * 4 + 1];
+            const unsigned char r = row[x * 4 + 2];
+            if ((r + g + b) / 3 > 205) {
+                sr += r;
+                sg += g;
+                sb += b;
+                ++count;
+            }
+        }
+    }
+    if (count > 0) {
+        *out_r = static_cast<unsigned char>(sr / count);
+        *out_g = static_cast<unsigned char>(sg / count);
+        *out_b = static_cast<unsigned char>(sb / count);
+    } else {
+        *out_r = 255;
+        *out_g = 255;
+        *out_b = 255;
+    }
+}
+
+static void erase_overlay_box(
+    cairo_surface_t* surf,
+    const StandaloneOverlayBox& box,
+    unsigned char br, unsigned char bg, unsigned char bb
+) {
+    const int w = cairo_image_surface_get_width(surf);
+    const int h = cairo_image_surface_get_height(surf);
+    const int stride = cairo_image_surface_get_stride(surf);
+    unsigned char* data = cairo_image_surface_get_data(surf);
+
+    const double cx = box.x + box.w * 0.5;
+    const double cy = box.y + box.h * 0.5;
+    const double rx = std::max(1.0, box.w * 0.5);
+    const double ry = std::max(1.0, box.h * 0.5);
+    const int y_end = std::min(h, box.y + box.h);
+    const int x_end = std::min(w, box.x + box.w);
+
+    for (int y = std::max(0, box.y); y < y_end; ++y) {
+        unsigned char* row = data + y * stride;
+        for (int x = std::max(0, box.x); x < x_end; ++x) {
+            if (box.is_ellipse) {
+                const double dx = (x - cx) / rx;
+                const double dy = (y - cy) / ry;
+                if (dx * dx + dy * dy > 1.0) continue;
+            }
+            if (box.erase_only_ink) {
+                const int b = row[x * 4 + 0];
+                const int g = row[x * 4 + 1];
+                const int r = row[x * 4 + 2];
+                const int diff = std::abs(r - static_cast<int>(br))
+                               + std::abs(g - static_cast<int>(bg))
+                               + std::abs(b - static_cast<int>(bb));
+                if (diff <= 35 && (r + g + b) / 3 >= 200) continue;
+            }
+            row[x * 4 + 0] = bb;
+            row[x * 4 + 1] = bg;
+            row[x * 4 + 2] = br;
+        }
+    }
+    cairo_surface_mark_dirty(surf);
+}
+
+static void draw_overlay_text(cairo_t* cr, const StandaloneOverlayBox& box) {
+    if (!box.text || !*box.text || box.w < 24 || box.h < 18) return;
+
+    PangoFontMap* font_map = nullptr;
+    PangoContext* pango_context = nullptr;
+    PangoLayout* layout = nullptr;
+    try {
+        font_map = pango_cairo_font_map_new_for_font_type(CAIRO_FONT_TYPE_FT);
+        if (font_map) {
+            pango_context = pango_font_map_create_context(font_map);
+            pango_cairo_update_context(cr, pango_context);
+            layout = pango_layout_new(pango_context);
+        } else {
+            layout = pango_cairo_create_layout(cr);
+        }
+        if (!layout) throw std::runtime_error("Could not create Pango overlay layout");
+        pango_cairo_context_set_resolution(pango_layout_get_context(layout), 72.0);
+
+        const double pad_x = box.is_ellipse ? std::max(8.0, box.w * 0.08) : std::max(8.0, std::min(22.0, box.w * 0.03));
+        const double pad_y = box.is_ellipse ? std::max(6.0, box.h * 0.08) : std::max(4.0, box.h * 0.08);
+        const double avail_w = std::max(16.0, box.w - 2.0 * pad_x);
+        const double avail_h = std::max(14.0, box.h - 2.0 * pad_y);
+
+        pango_layout_set_width(layout, static_cast<int>(avail_w * PANGO_SCALE));
+        pango_layout_set_wrap(layout, PANGO_WRAP_WORD);
+        pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
+        pango_layout_set_text(layout, box.text, -1);
+
+        const double max_font = std::min(22.0, std::max(10.0, avail_h * 0.38));
+        const double min_font = 7.5;
+        double chosen = min_font;
+        int text_w = 0, text_h = 0;
+
+        for (double sz = max_font; sz >= min_font; sz -= 0.5) {
+            PangoFontDescription* desc = pango_font_description_new();
+            pango_font_description_set_family(desc, "Noto Sans Kannada");
+            pango_font_description_set_weight(desc, PANGO_WEIGHT_SEMIBOLD);
+            pango_font_description_set_size(desc, static_cast<int>(sz * PANGO_SCALE));
+            pango_layout_set_font_description(layout, desc);
+            pango_layout_set_spacing(layout, static_cast<int>(sz * 0.25 * PANGO_SCALE));
+            pango_layout_get_pixel_size(layout, &text_w, &text_h);
+            pango_font_description_free(desc);
+            if (text_w <= avail_w + 1.0 && text_h <= avail_h + 1.0) {
+                chosen = sz;
+                break;
+            }
+        }
+
+        PangoFontDescription* desc = pango_font_description_new();
+        pango_font_description_set_family(desc, "Noto Sans Kannada");
+        pango_font_description_set_weight(desc, PANGO_WEIGHT_SEMIBOLD);
+        pango_font_description_set_size(desc, static_cast<int>(chosen * PANGO_SCALE));
+        pango_layout_set_font_description(layout, desc);
+        pango_layout_set_spacing(layout, static_cast<int>(chosen * 0.25 * PANGO_SCALE));
+        pango_layout_get_pixel_size(layout, &text_w, &text_h);
+        pango_font_description_free(desc);
+
+        const double draw_x = box.x + pad_x;
+        double draw_y = box.y + pad_y + (avail_h - text_h) * 0.5;
+        if (draw_y < box.y + 2.0) draw_y = box.y + 2.0;
+
+        cairo_set_source_rgb(cr, 0.06, 0.06, 0.06);
+        cairo_move_to(cr, draw_x, draw_y);
+        pango_cairo_show_layout(cr, layout);
+
+        g_object_unref(layout);
+        if (pango_context) g_object_unref(pango_context);
+        if (font_map) g_object_unref(font_map);
+    } catch (...) {
+        if (layout) g_object_unref(layout);
+        if (pango_context) g_object_unref(pango_context);
+        if (font_map) g_object_unref(font_map);
+        throw;
+    }
+}
+
+int standalone_pdf_add_comic_page(
+    void* handle,
+    const char* png_path,
+    const StandaloneOverlayBox* boxes,
+    int box_count,
+    char** error
+) {
+    if (error) *error = nullptr;
+    cairo_surface_t* canvas = nullptr;
+    cairo_t* canvas_cr = nullptr;
+    try {
+        if (!handle || !png_path || !*png_path) {
+            throw std::runtime_error("PDF writer or comic page image path is null");
+        }
+        auto& writer = *static_cast<StandalonePdfWriter*>(handle);
+        if (writer.finished) throw std::runtime_error("PDF writer is finalized");
+
+        CairoSurfaceGuard src;
+        src.surface = cairo_image_surface_create_from_png(png_path);
+        const auto status = cairo_surface_status(src.surface);
+        if (status != CAIRO_STATUS_SUCCESS) {
+            throw std::runtime_error(std::string("Could not load comic PNG: ") +
+                                     cairo_status_to_string(status));
+        }
+        const int img_w = cairo_image_surface_get_width(src.surface);
+        const int img_h = cairo_image_surface_get_height(src.surface);
+        if (img_w <= 0 || img_h <= 0) {
+            throw std::runtime_error("Comic PNG has invalid dimensions");
+        }
+
+        canvas = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, img_w, img_h);
+        if (cairo_surface_status(canvas) != CAIRO_STATUS_SUCCESS) {
+            throw std::runtime_error("Could not allocate comic canvas surface");
+        }
+        canvas_cr = cairo_create(canvas);
+        cairo_set_source_surface(canvas_cr, src.surface, 0.0, 0.0);
+        cairo_paint(canvas_cr);
+        cairo_surface_flush(canvas);
+
+        // Erase old text in all boxes first so neighboring overlays never clip each other.
+        for (int i = 0; i < box_count; ++i) {
+            if (!boxes) break;
+            const auto& box = boxes[i];
+            if (box.w <= 0 || box.h <= 0) continue;
+            unsigned char br = 255, bg = 255, bb = 255;
+            sample_bright_bg(canvas, box.x, box.y, box.w, box.h, &br, &bg, &bb);
+            erase_overlay_box(canvas, box, br, bg, bb);
+        }
+        for (int i = 0; i < box_count; ++i) {
+            if (!boxes) break;
+            draw_overlay_text(canvas_cr, boxes[i]);
+        }
+        check_cairo_status(canvas_cr);
+        cairo_surface_flush(canvas);
+
+        // Fit the full comic artwork cleanly onto the PDF page (minimal/no text margins).
+        const double sx = writer.width / static_cast<double>(img_w);
+        const double sy = writer.height / static_cast<double>(img_h);
+        const double scale = std::min(sx, sy);
+        const double draw_w = img_w * scale;
+        const double draw_h = img_h * scale;
+        const double draw_x = (writer.width - draw_w) * 0.5;
+        const double draw_y = (writer.height - draw_h) * 0.5;
+
+        cairo_save(writer.context);
+        cairo_translate(writer.context, draw_x, draw_y);
+        cairo_scale(writer.context, scale, scale);
+        cairo_set_source_surface(writer.context, canvas, 0.0, 0.0);
+        cairo_paint(writer.context);
+        cairo_restore(writer.context);
+        cairo_show_page(writer.context);
+        check_cairo_status(writer.context);
+
+        cairo_destroy(canvas_cr);
+        cairo_surface_destroy(canvas);
+        return 0;
+    } catch (const std::exception& exception) {
+        if (canvas_cr) cairo_destroy(canvas_cr);
+        if (canvas) cairo_surface_destroy(canvas);
+        set_error(error, exception.what());
+        return -1;
+    } catch (...) {
+        if (canvas_cr) cairo_destroy(canvas_cr);
+        if (canvas) cairo_surface_destroy(canvas);
+        set_error(error, "Unknown PDF comic page error");
         return -1;
     }
 }

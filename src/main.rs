@@ -360,6 +360,11 @@ impl PdfDesktopApp {
                             PictureMode::EnhanceOriginals,
                             "Enhance / replace",
                         );
+                        ui.selectable_value(
+                            &mut self.picture_mode,
+                            PictureMode::ComicOverlay,
+                            "Comic bubbles",
+                        );
                     });
 
                     ui.add_space(12.0);
@@ -399,6 +404,9 @@ impl PdfDesktopApp {
                     }
                     PictureMode::EnhanceOriginals => {
                         "Preserves covers and inline illustrations and runs the configured enhancer CLI/script (falling back to originals if unset or failing)."
+                    }
+                    PictureMode::ComicOverlay => {
+                        "Keeps full comic artwork intact, erases speech-bubble/caption text, and overlays Kannada. Uses the optional Vision LLM from Setup (or local Tesseract TSV + IndicTrans2 offline)."
                     }
                 };
                 ui.label(picture_hint);
@@ -511,6 +519,33 @@ impl PdfDesktopApp {
                         );
                     });
                     ui.weak("Use an executable name from PATH or browse to its full path. Hindi and English Tesseract data are checked too. Optional Image enhancer is called as: <enhancer> <input.png> <output.png>.");
+
+                    ui.add_space(14.0);
+                    ui.heading("Comic Vision LLM (optional)");
+                    ui.separator();
+                    ui.add_enabled_ui(!self.running, |ui| {
+                        ui.label("Vision API URL (leave empty for Gemini)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.vision_api_url)
+                                .desired_width(520.0)
+                                .hint_text("https://generativelanguage.googleapis.com/... or http://localhost:11434/v1/chat/completions"),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Model");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.vision_model)
+                                    .desired_width(240.0),
+                            );
+                            ui.add_space(10.0);
+                            ui.label("API key env var");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.vision_api_key_env)
+                                    .desired_width(180.0),
+                            );
+                        });
+                    });
+                    ui.weak("Stores only the environment variable name (never the secret key). When unset and URL is empty, Comic bubbles mode falls back to offline Tesseract TSV + IndicTrans2.");
 
                     ui.add_space(14.0);
                     ui.label("CTranslate2 is linked when this app is built. Set CT2_INSTALL for a non-standard native install, or let CMake find a system install.");
