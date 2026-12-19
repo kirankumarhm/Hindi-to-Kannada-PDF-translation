@@ -27,6 +27,18 @@ unsafe extern "C" {
         text: *const c_char,
         error: *mut *mut c_char,
     ) -> c_int;
+    fn standalone_pdf_add_image_page(
+        handle: *mut c_void,
+        png_path: *const c_char,
+        error: *mut *mut c_char,
+    ) -> c_int;
+    fn standalone_pdf_add_page_with_images(
+        handle: *mut c_void,
+        text: *const c_char,
+        image_paths: *const *const c_char,
+        image_count: c_int,
+        error: *mut *mut c_char,
+    ) -> c_int;
     fn standalone_pdf_finish(handle: *mut c_void, error: *mut *mut c_char) -> c_int;
     fn standalone_pdf_destroy(handle: *mut c_void);
     fn standalone_free_error(error: *mut c_char);
@@ -78,6 +90,31 @@ impl SourceLanguage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureMode {
+    TextOnly,
+    PreserveOriginals,
+    EnhanceOriginals,
+}
+
+impl PictureMode {
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "text_only" => Self::TextOnly,
+            "enhance_originals" => Self::EnhanceOriginals,
+            _ => Self::PreserveOriginals,
+        }
+    }
+
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::TextOnly => "text_only",
+            Self::PreserveOriginals => "preserve_originals",
+            Self::EnhanceOriginals => "enhance_originals",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct JobConfig {
     pub input: PathBuf,
@@ -85,6 +122,7 @@ pub struct JobConfig {
     pub settings: AppSettings,
     pub language: SourceLanguage,
     pub fallback_language: SourceLanguage,
+    pub picture_mode: PictureMode,
     pub dpi: u32,
     pub font_size: f64,
     pub overwrite_output: bool,
@@ -208,6 +246,14 @@ pub fn check_setup(settings: &AppSettings) -> SetupReport {
         Err(error) => report
             .errors
             .push(format!("Tesseract is unavailable: {error}")),
+    }
+
+    if PictureMode::from_setting(&settings.picture_mode) == PictureMode::EnhanceOriginals
+        && settings.image_enhancer.trim().is_empty()
+    {
+        report.warnings.push(
+            "No image enhancer command is configured; extracted pictures will be kept as originals.".into(),
+        );
     }
 
     report
@@ -335,6 +381,51 @@ impl PdfWriter {
         Ok(())
     }
 
+    fn add_image_page(&mut self, png_path: &Path) -> Result<(), String> {
+        let path = CString::new(
+            png_path
+                .to_str()
+                .ok_or("Image path is not valid UTF-8")?,
+        )
+        .map_err(|_| "Image path contains a NUL byte")?;
+        let mut error = std::ptr::null_mut();
+        let status = unsafe { standalone_pdf_add_image_page(self.handle, path.as_ptr(), &mut error) };
+        if status != 0 {
+            return Err(unsafe { take_native_error(error) });
+        }
+        Ok(())
+    }
+
+    fn add_page_with_images(&mut self, text: &str, image_paths: &[PathBuf]) -> Result<(), String> {
+        if image_paths.is_empty() {
+            return self.add_page(text);
+        }
+        let text = CString::new(text.replace('\0', " "))
+            .map_err(|_| "Translated page contains an invalid NUL byte")?;
+        let c_paths: Vec<CString> = image_paths
+            .iter()
+            .map(|p| {
+                let s = p.to_str().ok_or("Image path is not valid UTF-8")?;
+                CString::new(s).map_err(|_| "Image path contains a NUL byte".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let ptrs: Vec<*const c_char> = c_paths.iter().map(|s| s.as_ptr()).collect();
+        let mut error = std::ptr::null_mut();
+        let status = unsafe {
+            standalone_pdf_add_page_with_images(
+                self.handle,
+                text.as_ptr(),
+                ptrs.as_ptr(),
+                ptrs.len() as c_int,
+                &mut error,
+            )
+        };
+        if status != 0 {
+            return Err(unsafe { take_native_error(error) });
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), String> {
         if self.finished {
             return Ok(());
@@ -405,6 +496,11 @@ where
         .map_err(|error| format!("Cannot create output directory: {error}"))?;
     let output_parent = fs::canonicalize(output_parent)
         .map_err(|error| format!("Cannot resolve output directory: {error}"))?;
+    check_writable_directory(&output_parent).map_err(|error| {
+        format!(
+            "Output directory is not writable (for example, a read-only or NTFS drive). Choose a writable folder on your Mac. Details: {error}"
+        )
+    })?;
     let output_name = config
         .output
         .file_name()
@@ -458,8 +554,10 @@ where
             .map_err(|error| format!("Cannot write checkpoint manifest: {error}"))?;
     }
 
-    let page_count = pdf_page_count(&input, &config.settings.tools.pdfinfo)?;
-    let image_counts = pdf_image_counts(&input, page_count, &config.settings.tools.pdfimages)?;
+    let (page_count, page_size) = pdf_info(&input, &config.settings.tools.pdfinfo)?;
+    let image_meta = pdf_image_list(&input, page_count, &config.settings.tools.pdfimages)?;
+    let image_counts = count_images_per_page(&image_meta, page_count);
+    let repeated_objects = find_repeated_small_objects(&image_meta, page_size);
     report(Progress {
         page: 0,
         total: page_count,
@@ -483,19 +581,67 @@ where
                 detail: format!("Reading page {page} of {page_count}"),
             });
 
+            let has_images = image_counts
+                .get((page - 1) as usize)
+                .copied()
+                .unwrap_or_default()
+                > 0;
+            let digital_text = if !cache.is_file() || config.picture_mode != PictureMode::TextOnly {
+                extract_digital_text(&input, page, &config.settings.tools.pdftotext)?
+            } else {
+                String::new()
+            };
+            let has_digital_source = matches_source_language(&digital_text, config.language);
+
+            let (kept_images, is_full_cover_page) = if config.picture_mode != PictureMode::TextOnly
+                && has_images
+            {
+                let page_images = extract_preserved_page_images(
+                    &input,
+                    page,
+                    &image_meta,
+                    page_size,
+                    &repeated_objects,
+                    &job_dir,
+                    &config.settings.tools.pdfimages,
+                    config.picture_mode,
+                    config.settings.image_enhancer.trim(),
+                    &mut report,
+                    page_count,
+                );
+                match page_images {
+                    Ok(res) => res,
+                    Err(error) => {
+                        report(Progress {
+                            page: page - 1,
+                            total: page_count,
+                            detail: format!("Page {page}: skipping pictures ({error})"),
+                        });
+                        (Vec::new(), false)
+                    }
+                }
+            } else {
+                (Vec::new(), false)
+            };
+
+            if is_full_cover_page && kept_images.len() == 1 && !has_digital_source {
+                writer
+                    .add_image_page(&kept_images[0])
+                    .map_err(|error| format!("Could not write cover page {page}: {error}"))?;
+                report(Progress {
+                    page,
+                    total: page_count,
+                    detail: format!("Completed page {page} of {page_count} (preserved cover)"),
+                });
+                continue;
+            }
+
             let translated = if cache.is_file() {
                 fs::read_to_string(&cache)
                     .map_err(|error| format!("Cannot read page {page} checkpoint: {error}"))?
             } else {
-                let digital_text =
-                    extract_digital_text(&input, page, &config.settings.tools.pdftotext)?;
-                let has_images = image_counts
-                    .get((page - 1) as usize)
-                    .copied()
-                    .unwrap_or_default()
-                    > 0;
                 let source_text =
-                    if has_images || !matches_source_language(&digital_text, config.language) {
+                    if has_images || !has_digital_source {
                         match ocr_page(
                             &input,
                             page,
@@ -506,11 +652,7 @@ where
                             &config.settings.tools.tesseract,
                         ) {
                             Ok(text) if matches_source_language(&text, config.language) => text,
-                            Ok(_) | Err(_)
-                                if matches_source_language(&digital_text, config.language) =>
-                            {
-                                digital_text
-                            }
+                            Ok(_) | Err(_) if has_digital_source => digital_text,
                             Ok(_) => String::new(),
                             Err(error) => return Err(error),
                         }
@@ -541,13 +683,25 @@ where
                 value
             };
 
-            writer
-                .add_page(&translated)
-                .map_err(|error| format!("Could not write translated page {page}: {error}"))?;
+            let formatted = clean_kannada_spacing(&translated);
+            if kept_images.is_empty() {
+                writer
+                    .add_page(&formatted)
+                    .map_err(|error| format!("Could not write translated page {page}: {error}"))?;
+            } else {
+                writer
+                    .add_page_with_images(&formatted, &kept_images)
+                    .map_err(|error| format!("Could not write translated page {page}: {error}"))?;
+            }
+            let image_note = if kept_images.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} picture(s))", kept_images.len())
+            };
             report(Progress {
                 page,
                 total: page_count,
-                detail: format!("Completed page {page} of {page_count}"),
+                detail: format!("Completed page {page} of {page_count}{image_note}"),
             });
         }
 
@@ -600,7 +754,34 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn pdf_page_count(path: &Path, pdfinfo: &str) -> Result<u32, String> {
+#[derive(Clone, Debug)]
+struct PdfImageMeta {
+    page: u32,
+    is_mask: bool,
+    width: u32,
+    height: u32,
+    color: String,
+    object_id: Option<u32>,
+    x_ppi: f64,
+    y_ppi: f64,
+}
+
+impl PdfImageMeta {
+    fn is_grayscale(&self) -> bool {
+        matches!(self.color.as_str(), "gray" | "mono")
+    }
+
+    fn area_ratio(&self, page_size: (f64, f64)) -> f64 {
+        if self.x_ppi <= 0.0 || self.y_ppi <= 0.0 || page_size.0 <= 0.0 || page_size.1 <= 0.0 {
+            return 0.0;
+        }
+        let img_w_pts = (self.width as f64 / self.x_ppi) * 72.0;
+        let img_h_pts = (self.height as f64 / self.y_ppi) * 72.0;
+        (img_w_pts * img_h_pts) / (page_size.0 * page_size.1)
+    }
+}
+
+fn pdf_info(path: &Path, pdfinfo: &str) -> Result<(u32, (f64, f64)), String> {
     let output = Command::new(pdfinfo)
         .arg(path)
         .output()
@@ -611,18 +792,42 @@ fn pdf_page_count(path: &Path, pdfinfo: &str) -> Result<u32, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    String::from_utf8_lossy(&output.stdout)
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let pages = stdout
         .lines()
         .find_map(|line| {
             line.strip_prefix("Pages:")
                 .and_then(|value| value.trim().parse().ok())
         })
         .filter(|count: &u32| *count > 0)
-        .ok_or_else(|| "Could not determine a nonzero PDF page count".into())
+        .ok_or_else(|| "Could not determine a nonzero PDF page count".to_string())?;
+    let page_size = stdout
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("Page size:")?.trim();
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 3 && parts[1] == "x" {
+                let w: f64 = parts[0].parse().ok()?;
+                let h: f64 = parts[2].parse().ok()?;
+                Some((w, h))
+            } else {
+                None
+            }
+        })
+        .unwrap_or((595.276, 841.890));
+    Ok((pages, page_size))
 }
 
-fn pdf_image_counts(path: &Path, page_count: u32, pdfimages: &str) -> Result<Vec<usize>, String> {
-    let mut counts = vec![0; page_count as usize];
+fn pdf_page_count(path: &Path, pdfinfo: &str) -> Result<u32, String> {
+    pdf_info(path, pdfinfo).map(|(pages, _)| pages)
+}
+
+fn pdf_image_list(
+    path: &Path,
+    page_count: u32,
+    pdfimages: &str,
+) -> Result<Vec<PdfImageMeta>, String> {
+    let mut entries = Vec::new();
     let mut child = Command::new(pdfimages)
         .arg("-list")
         .arg(path)
@@ -633,14 +838,35 @@ fn pdf_image_counts(path: &Path, page_count: u32, pdfimages: &str) -> Result<Vec
     let stdout = child.stdout.take().ok_or("Cannot read pdfimages output")?;
     for line in BufReader::new(stdout).lines().flatten() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 3 || fields[2] != "image" {
+        if fields.len() < 14 {
             continue;
         }
-        if let Ok(page) = fields[0].parse::<usize>() {
-            if (1..=counts.len()).contains(&page) {
-                counts[page - 1] += 1;
-            }
+        let Ok(page) = fields[0].parse::<u32>() else {
+            continue;
+        };
+        if !(1..=page_count).contains(&page) {
+            continue;
         }
+        let kind = fields[2];
+        if !matches!(kind, "image" | "mask" | "smask" | "stencil") {
+            continue;
+        }
+        let width = fields[3].parse::<u32>().unwrap_or(0);
+        let height = fields[4].parse::<u32>().unwrap_or(0);
+        let color = fields[5].to_ascii_lowercase();
+        let object_id = fields[10].parse::<u32>().ok();
+        let x_ppi = fields[12].parse::<f64>().unwrap_or(0.0);
+        let y_ppi = fields[13].parse::<f64>().unwrap_or(0.0);
+        entries.push(PdfImageMeta {
+            page,
+            is_mask: kind != "image",
+            width,
+            height,
+            color,
+            object_id,
+            x_ppi,
+            y_ppi,
+        });
     }
     let status = child
         .wait()
@@ -648,7 +874,240 @@ fn pdf_image_counts(path: &Path, page_count: u32, pdfimages: &str) -> Result<Vec
     if !status.success() {
         return Err("pdfimages could not inspect the source PDF".into());
     }
-    Ok(counts)
+    Ok(entries)
+}
+
+fn count_images_per_page(entries: &[PdfImageMeta], page_count: u32) -> Vec<usize> {
+    let mut counts = vec![0; page_count as usize];
+    for entry in entries {
+        if !entry.is_mask && (1..=page_count).contains(&entry.page) {
+            counts[(entry.page - 1) as usize] += 1;
+        }
+    }
+    counts
+}
+
+fn find_repeated_small_objects(
+    entries: &[PdfImageMeta],
+    page_size: (f64, f64),
+) -> std::collections::HashSet<u32> {
+    let mut page_sets: std::collections::HashMap<u32, std::collections::HashSet<u32>> =
+        std::collections::HashMap::new();
+    for entry in entries {
+        if entry.is_mask || entry.area_ratio(page_size) >= 0.25 {
+            continue;
+        }
+        if let Some(obj_id) = entry.object_id {
+            page_sets.entry(obj_id).or_default().insert(entry.page);
+        }
+    }
+    page_sets
+        .into_iter()
+        .filter(|(_, pages)| pages.len() > 2)
+        .map(|(obj_id, _)| obj_id)
+        .collect()
+}
+
+fn should_preserve_image(
+    meta: &PdfImageMeta,
+    page_size: (f64, f64),
+    repeated_objects: &std::collections::HashSet<u32>,
+) -> (bool, bool) {
+    if meta.is_mask {
+        return (false, false);
+    }
+    if meta.width < 120 || meta.height < 120 {
+        return (false, false);
+    }
+    if let Some(obj_id) = meta.object_id {
+        if repeated_objects.contains(&obj_id) {
+            return (false, false);
+        }
+    }
+    let ratio = meta.area_ratio(page_size);
+    let is_full_page = ratio >= 0.70;
+    if is_full_page {
+        return (meta.page == 1 && !meta.is_grayscale(), meta.page == 1 && !meta.is_grayscale());
+    }
+    (true, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_preserved_page_images<F>(
+    pdf: &Path,
+    page: u32,
+    all_meta: &[PdfImageMeta],
+    page_size: (f64, f64),
+    repeated_objects: &std::collections::HashSet<u32>,
+    job_dir: &Path,
+    pdfimages: &str,
+    picture_mode: PictureMode,
+    enhancer: &str,
+    report: &mut F,
+    page_count: u32,
+) -> Result<(Vec<PathBuf>, bool), String>
+where
+    F: FnMut(Progress),
+{
+    let page_meta: Vec<&PdfImageMeta> = all_meta.iter().filter(|m| m.page == page).collect();
+    let decisions: Vec<(bool, bool)> = page_meta
+        .iter()
+        .map(|m| should_preserve_image(m, page_size, repeated_objects))
+        .collect();
+    if !decisions.iter().any(|(keep, _)| *keep) {
+        return Ok((Vec::new(), false));
+    }
+
+    let page_img_dir = job_dir.join("images").join(format!("page-{page:08}"));
+    fs::create_dir_all(&page_img_dir)
+        .map_err(|error| format!("Cannot create image cache directory: {error}"))?;
+    let prefix = page_img_dir.join("raw");
+    let manifest_path = page_img_dir.join("kept.txt");
+
+    let mut kept_paths: Vec<PathBuf> = if manifest_path.is_file() {
+        let cached: Vec<PathBuf> = fs::read_to_string(&manifest_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        cached
+    } else {
+        let page_text = page.to_string();
+        let output = Command::new(pdfimages)
+            .args(["-png", "-f", &page_text, "-l", &page_text])
+            .arg(pdf)
+            .arg(&prefix)
+            .output()
+            .map_err(|error| format!("Cannot extract images on page {page}: {error}"))?;
+        if !output.status.success() {
+            return Err(format!("pdfimages -png failed on page {page}"));
+        }
+
+        let mut extracted: Vec<PathBuf> = fs::read_dir(&page_img_dir)
+            .map_err(|error| format!("Cannot read extracted image directory: {error}"))?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("raw-") && n.ends_with(".png"))
+            })
+            .collect();
+        extracted.sort();
+
+        let mut kept = Vec::new();
+        for (idx, path) in extracted.into_iter().enumerate() {
+            let keep = decisions.get(idx).is_some_and(|(k, _)| *k);
+            if keep {
+                let target = page_img_dir.join(format!("img-{idx:03}.png"));
+                let _ = fs::remove_file(&target);
+                fs::rename(&path, &target)
+                    .map_err(|error| format!("Cannot store extracted image: {error}"))?;
+                kept.push(target);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        let manifest_content = kept
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = fs::write(&manifest_path, manifest_content);
+        kept
+    };
+
+    if picture_mode == PictureMode::EnhanceOriginals && !enhancer.is_empty() {
+        for path in &mut kept_paths {
+            let enhanced = path.with_file_name(format!(
+                "{}.enhanced.png",
+                path.file_stem().and_then(|s| s.to_str()).unwrap_or("img")
+            ));
+            if enhanced.is_file() {
+                *path = enhanced;
+                continue;
+            }
+            let status = Command::new(enhancer).arg(&*path).arg(&enhanced).status();
+            match status {
+                Ok(s) if s.success() && enhanced.is_file() => {
+                    *path = enhanced;
+                }
+                Ok(s) => {
+                    let _ = fs::remove_file(&enhanced);
+                    report(Progress {
+                        page: page - 1,
+                        total: page_count,
+                        detail: format!(
+                            "Page {page}: enhancer exited with {s}; keeping original image"
+                        ),
+                    });
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&enhanced);
+                    report(Progress {
+                        page: page - 1,
+                        total: page_count,
+                        detail: format!(
+                            "Page {page}: enhancer failed ({error}); keeping original image"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let is_cover = kept_paths.len() == 1
+        && decisions.iter().any(|(keep, cover)| *keep && *cover)
+        && page == 1;
+    Ok((kept_paths, is_cover))
+}
+
+fn clean_kannada_spacing(text: &str) -> String {
+    let mut paragraphs = Vec::new();
+    for raw_para in text.replace("\r\n", "\n").split("\n\n") {
+        let mut lines = Vec::new();
+        for line in raw_para.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let chars: Vec<char> = trimmed.chars().collect();
+            let mut out = String::with_capacity(trimmed.len());
+            let mut i = 0;
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch == ' ' || ch == '\t' {
+                    // Collapse runs of horizontal whitespace.
+                    while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+                        i += 1;
+                    }
+                    let next = chars.get(i).copied();
+                    let prev = out.chars().last();
+                    if matches!(next, Some(',' | '.' | ';' | ':' | '?' | '!' | ')' | ']')) {
+                        continue;
+                    }
+                    if matches!(prev, Some('(' | '[')) {
+                        continue;
+                    }
+                    if !out.is_empty() && next.is_some() {
+                        out.push(' ');
+                    }
+                    continue;
+                }
+                out.push(ch);
+                i += 1;
+            }
+            if !out.is_empty() {
+                lines.push(out);
+            }
+        }
+        if !lines.is_empty() {
+            paragraphs.push(lines.join("\n"));
+        }
+    }
+    paragraphs.join("\n\n")
 }
 
 fn extract_digital_text(path: &Path, page: u32, pdftotext: &str) -> Result<String, String> {
@@ -841,7 +1300,8 @@ fn validate_output_pdf(path: &Path, pdfinfo: &str) -> Result<(), String> {
 mod tests {
     use super::{
         check_setup, detect_source_language, matches_source_language, ocr_page,
-        validate_output_pdf, PdfWriter, SourceLanguage, TranslationEngine,
+        should_preserve_image, validate_output_pdf, PdfImageMeta, PdfWriter, SourceLanguage,
+        TranslationEngine,
     };
     use crate::settings::AppSettings;
     use std::path::Path;
@@ -958,6 +1418,74 @@ mod tests {
         .unwrap();
         assert!(!text.trim().is_empty());
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn preserves_covers_and_inline_art_skips_scans_masks_and_icons() {
+        let a4 = (595.0, 842.0);
+        let empty_repeated = std::collections::HashSet::new();
+
+        let cover = PdfImageMeta {
+            page: 1,
+            is_mask: false,
+            width: 1200,
+            height: 1920,
+            color: "rgb".into(),
+            object_id: Some(1),
+            x_ppi: 141.0,
+            y_ppi: 175.0,
+        };
+        assert_eq!(should_preserve_image(&cover, a4, &empty_repeated), (true, true));
+
+        let scanned_body = PdfImageMeta {
+            page: 5,
+            is_mask: false,
+            width: 1200,
+            height: 1920,
+            color: "gray".into(),
+            object_id: Some(2),
+            x_ppi: 141.0,
+            y_ppi: 175.0,
+        };
+        assert_eq!(
+            should_preserve_image(&scanned_body, a4, &empty_repeated),
+            (false, false)
+        );
+
+        let inline = PdfImageMeta {
+            page: 3,
+            is_mask: false,
+            width: 400,
+            height: 300,
+            color: "rgb".into(),
+            object_id: Some(3),
+            x_ppi: 150.0,
+            y_ppi: 150.0,
+        };
+        assert_eq!(should_preserve_image(&inline, a4, &empty_repeated), (true, false));
+
+        let tiny = PdfImageMeta {
+            width: 48,
+            height: 48,
+            ..inline.clone()
+        };
+        assert_eq!(should_preserve_image(&tiny, a4, &empty_repeated), (false, false));
+
+        let mask = PdfImageMeta {
+            is_mask: true,
+            ..inline.clone()
+        };
+        assert_eq!(should_preserve_image(&mask, a4, &empty_repeated), (false, false));
+
+        let repeated = std::collections::HashSet::from([3]);
+        assert_eq!(should_preserve_image(&inline, a4, &repeated), (false, false));
+    }
+
+    #[test]
+    fn cleans_indic_pretokenized_punctuation_spacing() {
+        let input = "ದರ್ಶನ ಯೋಗ ಕಾಲೇಜು , ಆರ್ಯ ವನ ( ಗುಜರಾತ್ ) .\n\nಮತ್ತು   ವಿನಾಶ !";
+        let expected = "ದರ್ಶನ ಯೋಗ ಕಾಲೇಜು, ಆರ್ಯ ವನ (ಗುಜರಾತ್).\n\nಮತ್ತು ವಿನಾಶ!";
+        assert_eq!(super::clean_kannada_spacing(input), expected);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 mod backend;
 mod settings;
 
-use backend::{JobConfig, JobOutcome, Progress, SourceLanguage};
+use backend::{JobConfig, JobOutcome, PictureMode, Progress, SourceLanguage};
 use eframe::egui;
 use rfd::FileDialog;
 use settings::AppSettings;
@@ -38,6 +38,7 @@ struct PdfDesktopApp {
     view: AppView,
     overwrite_output: bool,
     source_language: SourceLanguage,
+    picture_mode: PictureMode,
     dpi: u32,
     font_size: f32,
     page: u32,
@@ -64,6 +65,7 @@ impl Default for PdfDesktopApp {
             "sa" => SourceLanguage::Sanskrit,
             _ => SourceLanguage::Hindi,
         };
+        let picture_mode = PictureMode::from_setting(&settings.picture_mode);
         let dpi = settings.ocr_dpi.clamp(150, 600);
         let font_size = settings.pdf_font_size.clamp(7.0, 36.0) as f32;
         let overwrite_output = settings.replace_existing_output;
@@ -78,6 +80,7 @@ impl Default for PdfDesktopApp {
             view: AppView::Translate,
             overwrite_output,
             source_language,
+            picture_mode,
             dpi,
             font_size,
             page: 0,
@@ -101,6 +104,7 @@ impl PdfDesktopApp {
         }
         .into();
         self.settings.ocr_dpi = self.dpi;
+        self.settings.picture_mode = self.picture_mode.as_setting().into();
         self.settings.pdf_font_size = f64::from(self.font_size);
         self.settings.replace_existing_output = self.overwrite_output;
     }
@@ -221,6 +225,7 @@ impl PdfDesktopApp {
             } else {
                 SourceLanguage::Hindi
             },
+            picture_mode: self.picture_mode,
             dpi: self.dpi,
             font_size: f64::from(self.font_size),
             overwrite_output: self.overwrite_output,
@@ -338,6 +343,26 @@ impl PdfDesktopApp {
                     }
 
                     ui.add_space(12.0);
+                    ui.label("PICTURES");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(
+                            &mut self.picture_mode,
+                            PictureMode::TextOnly,
+                            "Text only",
+                        );
+                        ui.selectable_value(
+                            &mut self.picture_mode,
+                            PictureMode::PreserveOriginals,
+                            "Keep originals",
+                        );
+                        ui.selectable_value(
+                            &mut self.picture_mode,
+                            PictureMode::EnhanceOriginals,
+                            "Enhance / replace",
+                        );
+                    });
+
+                    ui.add_space(12.0);
                     ui.label(format!("OCR resolution · {} DPI", self.dpi));
                     ui.add(egui::Slider::new(&mut self.dpi, 150..=600).step_by(50.0));
                     ui.label(format!("PDF text size · {:.0} pt", self.font_size));
@@ -365,7 +390,18 @@ impl PdfDesktopApp {
                 });
 
                 ui.add_space(12.0);
-                ui.label("Scanned and image-heavy pages use local OCR. Output is a clean Kannada text PDF; source artwork is not preserved.");
+                let picture_hint = match self.picture_mode {
+                    PictureMode::TextOnly => {
+                        "Scanned and image-heavy pages use local OCR. Output is a clean Kannada text PDF; source artwork is not preserved."
+                    }
+                    PictureMode::PreserveOriginals => {
+                        "Preserves book covers and inline illustrations alongside Kannada text. Full-page scanned text pages are still OCR'd and translated."
+                    }
+                    PictureMode::EnhanceOriginals => {
+                        "Preserves covers and inline illustrations and runs the configured enhancer CLI/script (falling back to originals if unset or failing)."
+                    }
+                };
+                ui.label(picture_hint);
                 ui.add_space(14.0);
                 if self.running {
                     if ui.button("Cancel job").clicked() {
@@ -468,8 +504,13 @@ impl PdfDesktopApp {
                         tool_setting_row(ui, "PDF text", &mut self.settings.tools.pdftotext);
                         tool_setting_row(ui, "PDF render", &mut self.settings.tools.pdftoppm);
                         tool_setting_row(ui, "Tesseract OCR", &mut self.settings.tools.tesseract);
+                        tool_setting_row(
+                            ui,
+                            "Image enhancer",
+                            &mut self.settings.image_enhancer,
+                        );
                     });
-                    ui.weak("Use an executable name from PATH or browse to its full path. Hindi and English Tesseract data are checked too.");
+                    ui.weak("Use an executable name from PATH or browse to its full path. Hindi and English Tesseract data are checked too. Optional Image enhancer is called as: <enhancer> <input.png> <output.png>.");
 
                     ui.add_space(14.0);
                     ui.label("CTranslate2 is linked when this app is built. Set CT2_INSTALL for a non-standard native install, or let CMake find a system install.");
@@ -605,7 +646,26 @@ fn run_translation(config: JobConfig, sender: Sender<WorkerMessage>, cancel_flag
     let _ = sender.send(WorkerMessage::Finished(result));
 }
 
+fn configure_runtime_env() {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var_os("PANGOCAIRO_BACKEND").is_none() {
+            std::env::set_var("PANGOCAIRO_BACKEND", "fc");
+        }
+        let current = std::env::var("PATH").unwrap_or_default();
+        let mut parts: Vec<&str> = current.split(':').filter(|s| !s.is_empty()).collect();
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            if !parts.contains(&extra) && Path::new(extra).is_dir() {
+                parts.push(extra);
+            }
+        }
+        std::env::set_var("PATH", parts.join(":"));
+    }
+}
+
 fn main() -> eframe::Result {
+    configure_runtime_env();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 760.0])

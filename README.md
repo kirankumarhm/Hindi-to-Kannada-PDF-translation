@@ -113,10 +113,38 @@ Open the app's **Setup** view to choose:
 - **IndicTrans2 model directory** (`<model-root>` above; defaults to `$CT2_HOME` if set)
 - **Checkpoint and temporary work directory** (defaults to `$XDG_DATA_HOME/kannada-pdf-studio/work` or `$HOME/.local/share/kannada-pdf-studio/work`)
 - Executable paths for `pdfinfo`, `pdfimages`, `pdftotext`, `pdftoppm`, and `tesseract` (uses `PATH` by default)
+- Optional **Image enhancer** CLI/script invoked as `<enhancer> <input.png> <output.png>` when **Enhance / replace** picture mode is selected (for example, Real-ESRGAN, ImageMagick, or a custom replacement script)
 
 Click **Check setup** to verify all assets and tools, then **Save settings**. Settings are saved under `$XDG_CONFIG_HOME/kannada-pdf-studio/settings.json`, or `$HOME/.config/kannada-pdf-studio/settings.json` when `XDG_CONFIG_HOME` is unset.
 
-## Packaging (Linux)
+## Picture handling
+
+In the **Translate** view, choose how embedded pictures are handled:
+- **Text only:** Emits a clean Kannada text PDF without source pictures.
+- **Keep originals** *(default)*: Extracts page-1 color covers and inline non-mask illustrations (≥ 120×120 px) as PNG, skips tiny icons, masks, repeated headers/logos, and full-page scanned text pages (which are still OCR'd and translated), and embeds kept pictures alongside Kannada text.
+- **Enhance / replace:** Same extraction/filtering rules as **Keep originals**, plus runs your configured **Image enhancer** command on each extracted PNG (cached as `*.enhanced.png`), falling back to the original if unset or failing.
+
+Extracted image caches live under `images/page-XXXXXXXX/` inside the job's checkpoint directory so existing `page-*.kn.txt` text checkpoints are reused.
+
+## Packaging
+
+### Standalone macOS app (`.app`)
+
+To build a self-contained macOS app bundle with all non-system dynamic libraries (`libindic_standalone_native.dylib`, `libctranslate2`, and Homebrew dependencies) bundled, relocated, and ad-hoc signed:
+
+```bash
+CT2_INSTALL=/path/to/ctranslate2/install bash package-macos.sh
+```
+
+The standalone bundle is created at `dist/Kannada PDF Studio.app` (~69 MB). Launch it by double-clicking it (or dragging it to `/Applications`) or running:
+
+```bash
+open "dist/Kannada PDF Studio.app"
+```
+
+When launched from Finder, the app automatically appends `/opt/homebrew/bin` and `/usr/local/bin` to `PATH` and uses Pango's Fontconfig/FreeType backend (`CAIRO_FONT_TYPE_FT` / `PANGOCAIRO_BACKEND=fc`) for clean Kannada shaping and spacing. IndicTrans2 model weights, Poppler, Tesseract, and the Noto Sans Kannada font remain external prerequisites.
+
+### Linux app folder
 
 To stage a Linux app folder with the executable, its native bridge, and this README:
 
@@ -132,10 +160,11 @@ The staged folder is `dist/kannada-pdf-studio`. IndicTrans2 weights and system P
 - **`Compatibility with CMake < 3.5 has been removed` while building CTranslate2**: Pass `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` when configuring CTranslate2 with CMake 4+.
 - **Missing model asset errors in Setup**: Ensure **IndicTrans2 model directory** points to your `<model-root>` weights folder (not the CTranslate2 C++ library folder) and that `indic-en-int8/source_vocabulary.txt` contains `san_Deva`.
 - **`Tesseract language data is missing: hin`**: Download `hin.traineddata` (and optionally `san.traineddata`) into Tesseract's `tessdata` directory (e.g., `/opt/homebrew/share/tessdata/` on Apple Silicon) or install `tesseract-lang`.
+- **`Output directory is not writable` / `error while writing to output stream`**: On macOS, external NTFS drives are mounted read-only. Click **Save as** next to **KANNADA OUTPUT** and select a writable folder on your Mac (for example, `~/Documents`).
 - **Stale CMake cache after moving the repo**: `build.rs` automatically clears `native-build` if `CMakeCache.txt` references an old `CMAKE_HOME_DIRECTORY`.
 
 ## Behavior and limitations
 
 PDFs are handled page by page. Image-heavy pages are rendered and OCR'd locally; completed Kannada pages are checkpointed in the configured work directory. Sanskrit digital text is translated using the `san_Deva` model tag. If Tesseract lacks `san` data, scanned Sanskrit uses Hindi Devanagari OCR and Setup displays a warning. Cancelling or interrupting a job retains completed pages for a later resume with the same source and settings.
 
-The current output is a clean Kannada text PDF. It does not preserve source photos, diagrams, or cartoon page layout.
+PDF output uses Pango's Fontconfig/FreeType backend with word wrapping (`PANGO_WRAP_WORD`) and extra vertical line spacing so Kannada conjuncts and word spaces render cleanly. **Keep originals** and **Enhance / replace** preserve book covers and inline illustrations; full-page comic speech-bubble inpainting/overlay (e.g., *Amar Chitra Katha*) and exact original page-layout reconstruction are not yet implemented.
